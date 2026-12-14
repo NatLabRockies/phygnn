@@ -1,0 +1,73 @@
+phygnn.layers.custom\_layers.Sup3rHierarchicalTransformerBlock
+==============================================================
+
+.. currentmodule:: phygnn.layers.custom_layers
+
+.. autoclass:: Sup3rHierarchicalTransformerBlock
+   :members:
+   :show-inheritance:
+   :inherited-members:
+   :special-members: __call__, __add__, __mul__
+
+   
+   
+   .. rubric:: Methods
+
+   .. autosummary::
+   
+      ~Sup3rHierarchicalTransformerBlock.add_loss
+      ~Sup3rHierarchicalTransformerBlock.add_metric
+      ~Sup3rHierarchicalTransformerBlock.add_variable
+      ~Sup3rHierarchicalTransformerBlock.add_weight
+      ~Sup3rHierarchicalTransformerBlock.build
+      ~Sup3rHierarchicalTransformerBlock.build_from_config
+      ~Sup3rHierarchicalTransformerBlock.call
+      ~Sup3rHierarchicalTransformerBlock.compute_mask
+      ~Sup3rHierarchicalTransformerBlock.compute_output_shape
+      ~Sup3rHierarchicalTransformerBlock.compute_output_spec
+      ~Sup3rHierarchicalTransformerBlock.count_params
+      ~Sup3rHierarchicalTransformerBlock.from_config
+      ~Sup3rHierarchicalTransformerBlock.get_build_config
+      ~Sup3rHierarchicalTransformerBlock.get_config
+      ~Sup3rHierarchicalTransformerBlock.get_weights
+      ~Sup3rHierarchicalTransformerBlock.load_own_variables
+      ~Sup3rHierarchicalTransformerBlock.quantize
+      ~Sup3rHierarchicalTransformerBlock.quantized_build
+      ~Sup3rHierarchicalTransformerBlock.quantized_call
+      ~Sup3rHierarchicalTransformerBlock.rematerialized_call
+      ~Sup3rHierarchicalTransformerBlock.save_own_variables
+      ~Sup3rHierarchicalTransformerBlock.set_weights
+      ~Sup3rHierarchicalTransformerBlock.stateless_call
+      ~Sup3rHierarchicalTransformerBlock.symbolic_call
+   
+   
+
+   
+   
+   .. rubric:: Attributes
+
+   .. autosummary::
+   
+      ~Sup3rHierarchicalTransformerBlock.compute_dtype
+      ~Sup3rHierarchicalTransformerBlock.dtype
+      ~Sup3rHierarchicalTransformerBlock.dtype_policy
+      ~Sup3rHierarchicalTransformerBlock.input
+      ~Sup3rHierarchicalTransformerBlock.input_dtype
+      ~Sup3rHierarchicalTransformerBlock.input_spec
+      ~Sup3rHierarchicalTransformerBlock.losses
+      ~Sup3rHierarchicalTransformerBlock.metrics
+      ~Sup3rHierarchicalTransformerBlock.metrics_variables
+      ~Sup3rHierarchicalTransformerBlock.non_trainable_variables
+      ~Sup3rHierarchicalTransformerBlock.non_trainable_weights
+      ~Sup3rHierarchicalTransformerBlock.output
+      ~Sup3rHierarchicalTransformerBlock.path
+      ~Sup3rHierarchicalTransformerBlock.quantization_mode
+      ~Sup3rHierarchicalTransformerBlock.supports_masking
+      ~Sup3rHierarchicalTransformerBlock.trainable
+      ~Sup3rHierarchicalTransformerBlock.trainable_variables
+      ~Sup3rHierarchicalTransformerBlock.trainable_weights
+      ~Sup3rHierarchicalTransformerBlock.variable_dtype
+      ~Sup3rHierarchicalTransformerBlock.variables
+      ~Sup3rHierarchicalTransformerBlock.weights
+   
+   
