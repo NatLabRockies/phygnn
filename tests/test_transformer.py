@@ -622,9 +622,7 @@ def test_sup3r_transformer_layer_patch_size_restores_shape():
 
     output = layer(x, hi_res_feature=hr, exo_data=exo_data)
 
-    assert isinstance(
-        layer.decoder.proj_layer, tf.keras.layers.Conv2DTranspose
-    )
+    assert isinstance(layer.decoder.proj_layer, tf.keras.layers.Conv2D)
     assert output.shape == x.shape
 
 
@@ -745,9 +743,7 @@ def test_sup3r_transformer_layer_patch_size_odd_restores_shape():
 
     output = layer(x, hi_res_feature=hr, exo_data=exo_data)
 
-    assert isinstance(
-        layer.decoder.proj_layer, tf.keras.layers.Conv2DTranspose
-    )
+    assert isinstance(layer.decoder.proj_layer, tf.keras.layers.Conv2D)
     assert output.shape == x.shape
 
 
