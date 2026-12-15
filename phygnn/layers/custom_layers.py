@@ -408,7 +408,12 @@ class PatchEncoder(tf.keras.layers.Layer):
 
 
 class PatchDecoder(tf.keras.layers.Layer):
-    """Project token features back to the query feature grid."""
+    """Project token features back to the query feature grid.
+
+    Patches larger than one are bilinearly upsampled and then convolved rather
+    than decoded with a strided transposed convolution, whose per-position
+    kernel weights imprint a periodic checkerboard pattern on the output.
+    """
 
     def __init__(
         self,
@@ -443,23 +448,62 @@ class PatchDecoder(tf.keras.layers.Layer):
         """Build the PatchDecoder layer based on an input shape."""
         self.rank = len(input_shape)
         self.patch_shape = _parse_patch_size(self.patch_size, self.rank)
-        kwargs = {
-            'filters': self.output_dim,
-            'kernel_size': self.patch_shape,
-            'strides': self.patch_shape,
-            'padding': 'valid',
-        }
-        self.proj_layer = (
-            tf.keras.layers.Conv2DTranspose(**kwargs)
-            if self.rank == 4
-            else tf.keras.layers.Conv3DTranspose(**kwargs)
-        )
+        self._upsample = any(size > 1 for size in self.patch_shape)
+        if self._upsample:
+            kwargs = {
+                'filters': self.output_dim,
+                'kernel_size': tuple(
+                    3 if size > 1 else 1 for size in self.patch_shape
+                ),
+                'padding': 'same',
+            }
+            self.proj_layer = (
+                tf.keras.layers.Conv2D(**kwargs)
+                if self.rank == 4
+                else tf.keras.layers.Conv3D(**kwargs)
+            )
+        else:
+            kwargs = {
+                'filters': self.output_dim,
+                'kernel_size': self.patch_shape,
+                'strides': self.patch_shape,
+                'padding': 'valid',
+            }
+            self.proj_layer = (
+                tf.keras.layers.Conv2DTranspose(**kwargs)
+                if self.rank == 4
+                else tf.keras.layers.Conv3DTranspose(**kwargs)
+            )
         self.proj_layer.build(input_shape)
         super().build(input_shape)
+
+    def _upsample_tokens(self, x):
+        """Bilinearly upsample the spatial axes by the patch size.
+
+        Parameters
+        ----------
+        x : tf.Tensor
+            4D or 5D token tensor.
+        """
+        if self.rank == 5:
+            x = tf.repeat(x, self.patch_shape[-1], axis=3)
+            steps = tf.shape(x)[3]
+            x = tf.transpose(x, [0, 3, 1, 2, 4])
+            x = tf.reshape(
+                x, [-1, tf.shape(x)[2], tf.shape(x)[3], x.shape[-1]]
+            )
+        size = tf.shape(x)[1:3] * tf.constant(self.patch_shape[:2])
+        x = tf.image.resize(x, size, method='bilinear')
+        if self.rank == 5:
+            x = tf.reshape(x, [-1, steps, size[0], size[1], x.shape[-1]])
+            x = tf.transpose(x, [0, 2, 3, 1, 4])
+        return x
 
     @tf.function(reduce_retracing=True)
     def call(self, x):
         """Decode token features back into the query feature space."""
+        if self._upsample:
+            x = self._upsample_tokens(x)
         return self.proj_layer(x)
 
     def get_config(self):
