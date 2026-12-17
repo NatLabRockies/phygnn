@@ -753,8 +753,7 @@ class MultiHeadAttention(tf.keras.layers.MultiHeadAttention):
     """MultiHeadAttention that accepts an additive pre-softmax bias.
 
     This layer uses the same constructor arguments as
-    ``keras.layers.MultiHeadAttention``. The only API extension is that
-    ``call()`` accepts a ``bias`` keyword argument. The bias is added to the
+    ``keras.layers.MultiHeadAttention``. The bias is added to the
     scaled QK^T logits before softmax and must broadcast onto
     ``(B, num_heads, T, S)``.
 
@@ -773,8 +772,15 @@ class MultiHeadAttention(tf.keras.layers.MultiHeadAttention):
         training=None,
         use_causal_mask=False,
         bias=None,
+        softmax_one=False,
     ):
-        """Call multi-head attention with optional bias."""
+        """Call multi-head attention with optional bias.
+
+        Parameters
+        ----------
+        softmax_one : bool
+            Include a fixed zero-logit, zero-value alternative in softmax.
+        """
         if not self.built:
             self.build(
                 query.shape,
@@ -830,6 +836,7 @@ class MultiHeadAttention(tf.keras.layers.MultiHeadAttention):
             attention_mask=attention_mask,
             training=training,
             bias=bias,
+            softmax_one=softmax_one,
         )
         attention_output = self._output_dense(attention_output)
 
@@ -851,7 +858,15 @@ class MultiHeadAttention(tf.keras.layers.MultiHeadAttention):
         attention_mask=None,
         training=None,
         bias=None,
+        softmax_one=False,
     ):
+        """Compute attention, optionally allowing unused probability mass.
+
+        Parameters
+        ----------
+        softmax_one : bool
+            Normalize against an extra unmasked zero logit when true.
+        """
         query = tf.multiply(query, 1.0 / tf.math.sqrt(float(self._key_dim)))
 
         attention_scores = tf.einsum(self._dot_product_equation, key, query)
@@ -861,9 +876,21 @@ class MultiHeadAttention(tf.keras.layers.MultiHeadAttention):
                 attention_scores, tf.cast(bias, attention_scores.dtype)
             )
 
+        if softmax_one:
+            attention_scores = tf.concat(
+                [attention_scores, tf.zeros_like(attention_scores[..., :1])],
+                axis=-1,
+            )
+            if attention_mask is not None:
+                attention_mask = tf.concat(
+                    [attention_mask, tf.ones_like(attention_mask[..., :1])],
+                    axis=-1,
+                )
         attention_scores = self._masked_softmax(
             attention_scores, attention_mask
         )
+        if softmax_one:
+            attention_scores = attention_scores[..., :-1]
         attention_scores_dropout = self._dropout_layer(
             attention_scores, training=training
         )
@@ -901,6 +928,8 @@ class WindowedMultiHeadAttention(MultiHeadAttention):
         Positive values enable temporal ALiBi and set its scaling factor.
     temporal_distance_scale : float
         Length scale in seconds over which temporal ALiBi decays.
+    softmax_one : bool
+        Include a zero-logit alternative in full and windowed attention.
     **kwargs
         Additional keyword arguments forwarded to ``MultiHeadAttention``.
 
@@ -924,9 +953,11 @@ class WindowedMultiHeadAttention(MultiHeadAttention):
         distance_scale=10000.0,
         temporal_bias_scale=0.0,
         temporal_distance_scale=86400.0,
+        softmax_one=False,
         **kwargs,
     ):
         super().__init__(num_heads=num_heads, key_dim=key_dim, **kwargs)
+        self.softmax_one = softmax_one
         self.window_size = window_size
         self.window_shift = int(window_shift)
         self.bias_scale = float(bias_scale)
@@ -1339,6 +1370,7 @@ class WindowedMultiHeadAttention(MultiHeadAttention):
             training=training,
             use_causal_mask=use_causal_mask,
             bias=bias,
+            softmax_one=self.softmax_one,
         )
         return tf.reshape(output, tf.shape(query))
 
@@ -1399,6 +1431,7 @@ class WindowedMultiHeadAttention(MultiHeadAttention):
             training=training,
             use_causal_mask=use_causal_mask,
             bias=bias_win,
+            softmax_one=self.softmax_one,
         )
 
         return self._reassemble_windows(output, query, geometry)
@@ -1471,6 +1504,7 @@ class WindowedMultiHeadAttention(MultiHeadAttention):
         config.update({
             'window_size': self.window_size,
             'window_shift': self.window_shift,
+            'softmax_one': self.softmax_one,
             'bias_scale': self.bias_scale,
             'distance_scale': self.distance_scale,
             'temporal_bias_scale': self.temporal_bias_scale,
@@ -1514,6 +1548,7 @@ class Sup3rTransformerLayer(tf.keras.layers.Layer):
         dropout=0.0,
         encode_query=True,
         decode=True,
+        softmax_one=False,
         **kwargs,
     ):
         """
@@ -1571,6 +1606,8 @@ class Sup3rTransformerLayer(tf.keras.layers.Layer):
         decode : bool
             Whether to decode tokens back to the input grid and add the input
             residual. If False, return the encoded latent tokens.
+        softmax_one : bool
+            Use Softmax-1 for observation cross-attention.
         **kwargs
             Additional keyword arguments for the layer.
         """
@@ -1599,6 +1636,7 @@ class Sup3rTransformerLayer(tf.keras.layers.Layer):
         self.dropout = dropout
         self.encode_query = encode_query
         self.decode = decode
+        self.softmax_one = softmax_one
 
         # -- shared layers --
         self.eq = PatchEncoder(
@@ -1626,6 +1664,7 @@ class Sup3rTransformerLayer(tf.keras.layers.Layer):
             patch_size=self.patch_size, embed_dim=self.embed_dim
         )
         self.attn = WindowedMultiHeadAttention(
+            softmax_one=self.softmax_one,
             window_size=self.window_size,
             window_shift=self.window_shift,
             num_heads=self.num_heads,
@@ -1774,10 +1813,11 @@ class Sup3rTransformerLayer(tf.keras.layers.Layer):
         self.lk.build((None, None, self.embed_dim))
         self.mlp = tf.keras.Sequential([
             tf.keras.layers.Dense(4 * self.embed_dim),
+            tf.keras.layers.DepthwiseConv2D(3, padding='same'),
             SwiGLU(),
             tf.keras.layers.Dense(self.embed_dim),
         ])
-        self.mlp.build((None, None, self.embed_dim))
+        self.mlp.build((None, None, None, self.embed_dim))
         if self.decode:
             self.decoder = PatchDecoder(
                 patch_size=self.patch_size, output_dim=x_shape[-1]
@@ -1791,6 +1831,25 @@ class Sup3rTransformerLayer(tf.keras.layers.Layer):
         self.attn.build(embed_shape, embed_shape, embed_shape)
 
         super().build(x_shape)
+
+    def _spatial_mlp(self, x, training):
+        """Mix reassembled spatial tokens independently at each time.
+
+        Parameters
+        ----------
+        x : tf.Tensor
+            Normalized features shaped (B, H, W, [T,] C).
+        training : bool | None
+            Training mode forwarded to the MLP.
+        """
+        if self.rank == 4:
+            return self.mlp(x, training=training)
+
+        x = tf.transpose(x, [0, 3, 1, 2, 4])
+        shape = tf.shape(x)
+        x = tf.reshape(x, [-1, shape[2], shape[3], self.embed_dim])
+        x = self.mlp(x, training=training)
+        return tf.transpose(tf.reshape(x, shape), [0, 2, 3, 1, 4])
 
     def get_config(self):
         """Get config for Keras serialization."""
@@ -1812,6 +1871,7 @@ class Sup3rTransformerLayer(tf.keras.layers.Layer):
             'temporal_distance_scale': self.temporal_distance_scale,
             'window_size': self.window_size,
             'window_shift': self.window_shift,
+            'softmax_one': self.softmax_one,
             'dropout': self.dropout,
             'encode_query': self.encode_query,
             'decode': self.decode,
@@ -1931,12 +1991,7 @@ class Sup3rTransformerLayer(tf.keras.layers.Layer):
 
         # shared post-attention: residual -> norm -> MLP -> residual
         attn_res = q + projected
-        out = self.lo(attn_res)
-        out_shape = tf.shape(out)
-        out = tf.reshape(out, [out_shape[0], -1, self.embed_dim])
-        out = attn_res + tf.reshape(
-            self.mlp(out, training=training), out_shape
-        )
+        out = attn_res + self._spatial_mlp(self.lo(attn_res), training)
 
         if not self.decode:
             return tf.where(has_observations, out, encoded_query)
@@ -2101,6 +2156,7 @@ class Sup3rHierarchicalTransformerBlock(tf.keras.layers.Layer):
         max_period_spatial=2,
         min_period_temporal=1,
         max_period_temporal=864000,
+        softmax_one=True,
         **kwargs,
     ):
         """Initialize the hierarchical transformer block.
@@ -2128,8 +2184,10 @@ class Sup3rHierarchicalTransformerBlock(tf.keras.layers.Layer):
             stage embedding width divided by its number of heads.
         window_sizes : int | sequence[int] | None
             Spatial attention-window side length at each scale.
-        window_shifts : int | sequence[int]
-            Shift increment between attention layers at each scale.
+        window_shifts : int | sequence[int | None] | None
+            Shift increment at each scale. Zero disables shifting (default).
+            None evenly distributes offsets over the local stage depth,
+            staggering the decoder by half a shift increment.
         bias_scales : float | sequence[float]
             Spatial ALiBi scale at each scale.
         distance_scales : float | sequence[float]
@@ -2148,6 +2206,8 @@ class Sup3rHierarchicalTransformerBlock(tf.keras.layers.Layer):
             Minimum period for temporal positional encoding.
         max_period_temporal : float
             Maximum period for temporal positional encoding.
+        softmax_one : bool
+            Use Softmax-1 in every encoder and decoder stage (default True).
         **kwargs
             Additional keyword arguments for the layer.
         """
@@ -2177,6 +2237,7 @@ class Sup3rHierarchicalTransformerBlock(tf.keras.layers.Layer):
         self.window_sizes = self._stage_values(
             window_sizes, n_stages, 'window_sizes'
         )
+        self.softmax_one = softmax_one
         self.window_shifts = self._stage_values(
             window_shifts, n_stages, 'window_shifts'
         )
@@ -2211,7 +2272,7 @@ class Sup3rHierarchicalTransformerBlock(tf.keras.layers.Layer):
             for i in range(n_stages)
         ]
         self.decoder_stages = [
-            self._make_stage(i, f'decoder_stage_{i}')
+            self._make_stage(i, f'decoder_stage_{i}', decoder=True)
             for i in range(n_stages - 1)
         ]
 
@@ -2228,16 +2289,30 @@ class Sup3rHierarchicalTransformerBlock(tf.keras.layers.Layer):
             )
         return values
 
-    def _make_stage(self, stage_index, name):
-        """Create one same-resolution latent cross-attention stage."""
+    def _make_stage(self, stage_index, name, decoder=False):
+        """Create one same-resolution latent cross-attention stage.
+
+        Parameters
+        ----------
+        stage_index : int
+            Resolution index in the hierarchy.
+        name : str
+            Prefix for layer names.
+        decoder : bool
+            Interleave automatic shifts with the encoder offsets.
+        """
         layers = []
         window_size = self.window_sizes[stage_index]
-        for layer_index in range(self.stage_depths[stage_index]):
-            shift = (
-                layer_index * self.window_shifts[stage_index] % window_size
-                if window_size is not None
-                else 0
-            )
+        increment = self.window_shifts[stage_index]
+        depth = self.stage_depths[stage_index]
+        for layer_index in range(depth):
+            if window_size is None:
+                shift = 0
+            elif increment is None:
+                slot = 2 * layer_index + int(decoder)
+                shift = slot * window_size // (2 * depth)
+            else:
+                shift = layer_index * increment % window_size
             layer = Sup3rTransformerLayer(
                 name=f'{name}_layer_{layer_index}',
                 patch_size=1,
@@ -2256,6 +2331,7 @@ class Sup3rHierarchicalTransformerBlock(tf.keras.layers.Layer):
                 ),
                 window_size=window_size,
                 window_shift=shift,
+                softmax_one=self.softmax_one,
                 dropout=self.dropout[stage_index],
                 encode_query=False,
                 decode=False,
@@ -2519,6 +2595,7 @@ class Sup3rHierarchicalTransformerBlock(tf.keras.layers.Layer):
             'key_dims': self.key_dims,
             'window_sizes': self.window_sizes,
             'window_shifts': self.window_shifts,
+            'softmax_one': self.softmax_one,
             'bias_scales': self.bias_scales,
             'distance_scales': self.distance_scales,
             'temporal_bias_scales': self.temporal_bias_scales,
