@@ -20,6 +20,22 @@ WindowedMultiHeadAttention = custom_layers_module.WindowedMultiHeadAttention
 # --- WindowedMultiHeadAttention ---
 
 
+def test_softmax_one():
+    """A single valid logit has sigmoid weight; empty rows contribute zero."""
+    layer = MultiHeadAttention(num_heads=1, key_dim=1)
+    layer.build((None, 3, 1), (None, 2, 1))
+    logits = tf.constant([[[[-2., 100.], [2., 100.], [0., 0.]]]])
+    mask = tf.constant([[[True, False], [True, False], [False, False]]])
+    output = layer._compute_attention(
+        tf.zeros((1, 3, 1, 1)), tf.zeros((1, 2, 1, 1)),
+        tf.ones((1, 2, 1, 1)), attention_mask=mask, bias=logits,
+        softmax_one=True,
+    )
+    np.testing.assert_allclose(
+        output[0, :, 0, 0], [0.11920292, 0.88079708, 0.0], rtol=1e-6
+    )
+
+
 def test_wmha_output_shape():
     """WMHA should produce correct output shapes."""
     layer = WindowedMultiHeadAttention(num_heads=2, key_dim=4, window_size=4)
@@ -176,7 +192,9 @@ def test_wmha_shifted_window_path(monkeypatch):
         training=None,
         use_causal_mask=False,
         bias=None,
+        softmax_one=False,
     ):
+        assert not softmax_one
         captured['query_shape'] = tuple(query.shape)
         captured['value_shape'] = tuple(value.shape)
         return query
@@ -211,7 +229,9 @@ def test_wmha_shifted_window_compacts_sparse_kv(monkeypatch):
         training=None,
         use_causal_mask=False,
         bias=None,
+        softmax_one=False,
     ):
+        assert softmax_one
         checks = [
             tf.debugging.assert_equal(tf.shape(query), [9, 8, 8]),
             tf.debugging.assert_equal(tf.shape(value), [9, 2, 8]),
@@ -224,6 +244,7 @@ def test_wmha_shifted_window_compacts_sparse_kv(monkeypatch):
     monkeypatch.setattr(MultiHeadAttention, 'call', fake_call)
 
     layer = WindowedMultiHeadAttention(
+        softmax_one=True,
         num_heads=2,
         key_dim=4,
         window_size=2,
@@ -261,7 +282,9 @@ def test_wmha_full_attention_compacts_sparse_kv(monkeypatch):
         training=None,
         use_causal_mask=False,
         bias=None,
+        softmax_one=False,
     ):
+        assert softmax_one
         checks = [
             tf.debugging.assert_equal(tf.shape(query), [2, 32, 8]),
             tf.debugging.assert_equal(tf.shape(value), [2, 3, 8]),
@@ -274,6 +297,7 @@ def test_wmha_full_attention_compacts_sparse_kv(monkeypatch):
     monkeypatch.setattr(MultiHeadAttention, 'call', fake_call)
 
     layer = WindowedMultiHeadAttention(
+        softmax_one=True,
         num_heads=2,
         key_dim=4,
         bias_scale=1.0,
@@ -435,6 +459,68 @@ def test_sup3r_transformer_layer_all_nan_is_identity():
 
     np.testing.assert_allclose(output[0], x[0], atol=1e-6)
     assert not np.allclose(output[1].numpy(), x[1].numpy())
+
+
+def test_spatial_mlp():
+    """A token affects its spatial neighbor across a window, not other times.
+    """
+    for shape in ((2, 4, 4, 8), (2, 4, 4, 3, 8)):
+        layer = Sup3rTransformerLayer(
+            patch_size=1, embed_dim=8, num_heads=2, window_size=2
+        )
+        layer.build(shape, shape, (*shape[:-1], 2))
+        for weight in layer.mlp.trainable_weights:
+            weight.assign(tf.ones_like(weight))
+        x = np.zeros(shape, np.float32)
+        baseline = layer._spatial_mlp(tf.constant(x), training=False)
+        x[0, 1, 1, 0] = 1
+        delta = layer._spatial_mlp(tf.constant(x), training=False) - baseline
+        assert tf.reduce_any(delta[0, 1, 2] != 0)
+        np.testing.assert_array_equal(delta[1], 0)
+        if len(shape) == 5:
+            np.testing.assert_array_equal(delta[:, :, :, 1:], 0)
+
+
+def test_hierarchical_softmax_one():
+    """Only the hierarchy defaults to Softmax-1, including after reload."""
+    assert not Sup3rTransformerLayer().attn.softmax_one
+    for kwargs in ({}, {'softmax_one': False}):
+        block = Sup3rHierarchicalTransformerBlock(
+            stage_dims=(8, 16), window_sizes=(4, None), **kwargs
+        )
+        restored = Sup3rHierarchicalTransformerBlock.from_config(
+            block.get_config()
+        )
+        expected = kwargs.get('softmax_one', True)
+        for stage in (*restored.encoder_stages, *restored.decoder_stages):
+            for layer in stage:
+                assert layer.get_config()['softmax_one'] is expected
+                assert layer.attn.get_config()['softmax_one'] is expected
+
+
+def test_hierarchical_window_shifts():
+    """Only automatic decoder shifts are staggered after serialization."""
+    explicit = [[0, 15, 30, 14], [0, 0, 0]]
+    for shifts, encoder, decoder in (
+        (None, [[0, 7, 15, 23], [0, 9, 19]], [[3, 11, 19, 27], [4, 14, 24]]),
+        ((15, 0, 0), explicit, explicit),
+    ):
+        block = Sup3rHierarchicalTransformerBlock(
+            stage_dims=(8, 16, 32),
+            stage_depths=(4, 3, 1),
+            window_sizes=(31, 29, None),
+            window_shifts=shifts,
+        )
+        restored = Sup3rHierarchicalTransformerBlock.from_config(
+            block.get_config()
+        )
+        for stages, expected in (
+            (restored.encoder_stages, encoder),
+            (restored.decoder_stages, decoder),
+        ):
+            for stage, offsets in zip(stages, expected):
+                assert [layer.attn.window_shift for layer in stage] == offsets
+        assert restored.encoder_stages[-1][0].attn.window_shift == 0
 
 
 def test_hierarchical_transformer_shape_gradients_and_config():
