@@ -93,6 +93,75 @@ def test_wmha_get_config():
     assert config['temporal_distance_scale'] == pytest.approx(3_600.0)
 
 
+def test_wmha_invalid_overlap():
+    """Overlap requires local attention with a positive integer stride."""
+    for size, overlap in ((None, 1), (4, -1), (4, 1.5), (4, 4), (4, 5)):
+        with pytest.raises(ValueError, match='window_overlap'):
+            WindowedMultiHeadAttention(
+                window_size=size, window_overlap=overlap
+            )
+
+
+def test_wmha_overlap_taper():
+    """Four constant windows blend linearly across seams and corners."""
+    layer = WindowedMultiHeadAttention(window_size=4, window_overlap=2)
+    query = tf.zeros((1, 6, 6, 1))
+    geometry = layer._get_window_geometry(query, window_size=4)
+    windows = tf.broadcast_to(
+        tf.range(4, dtype=tf.float32)[:, None, None], (4, 16, 1)
+    )
+    output = layer._reassemble_windows(windows, query, geometry)
+    ramp = np.array([0, 0, 1 / 3, 2 / 3, 1, 1])
+    expected = 2 * ramp[:, None] + ramp[None, :]
+    np.testing.assert_allclose(output[0, :, :, 0], expected, atol=1e-6)
+
+
+def test_wmha_overlap_shift_and_padding():
+    """Shifted 4D and 5D windows preserve tokens and mask padding."""
+    layer = WindowedMultiHeadAttention(
+        window_size=4, window_shift=3, window_overlap=2
+    )
+    for shape in ((2, 5, 6, 3), (2, 5, 6, 2, 3)):
+        query = tf.random.uniform(shape, minval=1, maxval=2)
+        geometry = layer._get_window_geometry(query, window_size=4)
+        assert geometry.window_shift == 1
+        windows = layer._partition_windows(query, geometry)
+        mask = layer._build_window_mask(None, geometry)
+        np.testing.assert_array_equal(mask[:, 0, :], windows[..., 0] != 0)
+        output = layer._reassemble_windows(windows, query, geometry)
+        np.testing.assert_allclose(output, query, atol=1e-6)
+
+
+def test_wmha_overlap_sparse_gradients():
+    """Only valid observations contribute, even with empty windows."""
+    layer = WindowedMultiHeadAttention(
+        window_size=4,
+        window_shift=3,
+        window_overlap=2,
+        key_dim=4,
+        bias_scale=1.0,
+        temporal_bias_scale=1.0,
+        softmax_one=True,
+    )
+    query = tf.random.normal((2, 5, 7, 2, 4))
+    values = tf.Variable(tf.random.normal(query.shape))
+    missing = np.ones(query.shape[:-1], dtype=bool)
+    missing[0, 1:3, 2, :] = False
+    with tf.GradientTape() as tape:
+        output = layer(
+            query,
+            values,
+            kv_nan_mask=tf.constant(missing),
+            lat_lon=query[..., :2],
+            time=query[..., 2:3],
+        )
+        loss = tf.reduce_sum(tf.square(output))
+    gradients = tape.gradient(loss, [values, *layer.trainable_variables])
+    assert all(np.isfinite(g.numpy()).all() for g in gradients)
+    np.testing.assert_array_equal(gradients[0].numpy()[missing], 0)
+    assert np.any(gradients[0].numpy()[~missing] != 0)
+
+
 @pytest.mark.parametrize('temporal_distance_scale', [0, -1])
 def test_wmha_rejects_invalid_temporal_distance_scale(
     temporal_distance_scale,
@@ -521,6 +590,31 @@ def test_hierarchical_window_shifts():
             for stage, offsets in zip(stages, expected):
                 assert [layer.attn.window_shift for layer in stage] == offsets
         assert restored.encoder_stages[-1][0].attn.window_shift == 0
+
+
+def test_hierarchical_decoder_overlap():
+    """Only the last finest decoder layer opts into overlap on reload."""
+    with pytest.raises(ValueError, match='requires a decoder'):
+        Sup3rHierarchicalTransformerBlock(
+            stage_dims=(8,), window_sizes=4, decoder_window_overlap=2
+        )
+    block = Sup3rHierarchicalTransformerBlock(
+        stage_dims=(8, 16, 32),
+        stage_depths=(2, 2, 1),
+        window_sizes=(31, 29, None),
+        window_shifts=None,
+    )
+    config = block.get_config()
+    assert config['decoder_window_overlap'] == 0
+    config['decoder_window_overlap'] = 8
+    restored = Sup3rHierarchicalTransformerBlock.from_config(config)
+    final = restored.decoder_stages[0][-1]
+    for stage in (*restored.encoder_stages, *restored.decoder_stages):
+        for layer in stage:
+            expected = 8 if layer is final else 0
+            assert layer.get_config()['window_overlap'] == expected
+            assert layer.attn.get_config()['window_overlap'] == expected
+    assert restored.get_config()['decoder_window_overlap'] == 8
 
 
 def test_hierarchical_transformer_shape_gradients_and_config():

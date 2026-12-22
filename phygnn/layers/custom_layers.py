@@ -900,21 +900,25 @@ class MultiHeadAttention(tf.keras.layers.MultiHeadAttention):
 
 
 class WindowedMultiHeadAttention(MultiHeadAttention):
-    """MultiHeadAttention with overlapping spatial windowing.
+    """MultiHeadAttention with optional overlapping spatial windows.
 
-    Partitions query tokens into non-overlapping spatial windows, runs
-    attention per window, and reassembles the output.
+    Runs attention per window and blends overlapping outputs with a
+    normalized linear taper along each spatial axis.
 
-    This reduces peak memory from O(n_q * n_v) to
-    O(n_q * window_size^2) while preserving locality information from
-    ALiBi bias (or any additive pre-softmax bias).
+    Each window attends only to its own tokens. Increasing overlap adds
+    windows and increases attention memory use.
 
     Parameters
     ----------
-    window_size : int
-        Side length of the non-overlapping execution block in token units.
+    window_size : int | None
+        Window side length in tokens, or None for full attention.
         When patch encoding is active upstream, each token represents a
         ``patch_size x patch_size`` spatial region.
+    window_shift : int
+        Leading padding in tokens, wrapped modulo the window stride.
+    window_overlap : int
+        Number of tokens shared by neighboring windows along each axis.
+        Must be less than the window size. Zero disables blending.
     num_heads : int
         Number of attention heads.
     key_dim : int
@@ -953,12 +957,23 @@ class WindowedMultiHeadAttention(MultiHeadAttention):
         temporal_bias_scale=0.0,
         temporal_distance_scale=86400.0,
         softmax_one=False,
+        *,
+        window_overlap=0,
         **kwargs,
     ):
         super().__init__(num_heads=num_heads, key_dim=key_dim, **kwargs)
         self.softmax_one = softmax_one
         self.window_size = window_size
         self.window_shift = int(window_shift)
+        max_overlap = 0 if window_size is None else window_size - 1
+        if not isinstance(window_overlap, (int, np.integer)) or not (
+            0 <= window_overlap <= max_overlap
+        ):
+            raise ValueError(
+                'window_overlap must be a nonnegative integer smaller than '
+                'window_size, or zero for full attention.'
+            )
+        self.window_overlap = int(window_overlap)
         self.bias_scale = float(bias_scale)
         self.distance_scale = float(distance_scale)
         self.temporal_bias_scale = float(temporal_bias_scale)
@@ -1012,129 +1027,63 @@ class WindowedMultiHeadAttention(MultiHeadAttention):
                 initializer=tf.keras.initializers.Constant(slopes),
             )
 
-    def _get_window_geometry(self, query, window_size, time_steps=1):
-        """Get the full geometry for one windowed-attention call.
-
-        This applies shifted padded-window geometry for the multi-window
-        execution path.
-        """
-
-        batch_size = tf.shape(query)[0]
-        query_height = tf.shape(query)[1]
-        query_width = tf.shape(query)[2]
-
-        window_shift = min(self.window_shift, window_size - 1)
-
-        query_height_padding = (
-            window_size - (query_height + window_shift) % window_size
-        ) % window_size
-        query_width_padding = (
-            window_size - (query_width + window_shift) % window_size
-        ) % window_size
-        padded_query_height = (
-            query_height + window_shift + query_height_padding
-        )
-        padded_query_width = query_width + window_shift + query_width_padding
-        n_window_rows = padded_query_height // window_size
-        n_window_cols = padded_query_width // window_size
-        n_windows = n_window_rows * n_window_cols
-
-        return WindowGeometry(
-            batch_size=batch_size,
-            query_height=query_height,
-            query_width=query_width,
-            window_size=window_size,
-            window_shift=window_shift,
-            query_height_padding=query_height_padding,
-            query_width_padding=query_width_padding,
-            padded_query_height=padded_query_height,
-            padded_query_width=padded_query_width,
-            n_window_rows=n_window_rows,
-            n_window_cols=n_window_cols,
-            n_windows=n_windows,
-            time_steps=time_steps,
-        )
+    def _get_window_geometry(self, query, window_size):
+        """Cover both spatial axes, sharing overlap indices across tensors."""
+        shape = tf.shape(query)
+        stride = window_size - self.window_overlap
+        shift = self.window_shift % stride
+        extent = tf.maximum(shape[1:3] + shift - window_size, 0)
+        grid = 1 + (extent + stride - 1) // stride
+        padded = (grid - 1) * stride + window_size
+        indices = None
+        if self.window_overlap:
+            # Row-major window order, then row-major tokens within each.
+            rows, cols = [
+                tf.range(n)[:, None] * stride + tf.range(window_size)
+                for n in tf.unstack(grid)
+            ]
+            indices = tf.reshape(
+                rows[:, None, :, None] * padded[1] + cols[None, :, None, :],
+                [-1],
+            )
+        return WindowGeometry(shape, padded, grid, window_size, shift, indices)
 
     @staticmethod
     def _partition_windows(tensor, geometry):
-        """Reshape ``(B, H, W, C)`` or ``(B, H, W, T, C)`` into windows.
+        """Group tokens by window (or batch), keeping time inside space."""
+        if tensor is None:
+            return None
+        shape = tf.shape(tensor)
+        batch, channels = shape[0], shape[-1]
+        if geometry is None:
+            return tf.reshape(tensor, [batch, -1, channels])
 
-        For 4D input produces ``(B*n_win, ws*ws, C)``. For 5D produces
-        ``(B*n_win, ws*ws*T, C)`` with spatial positions as the outer index
-        (token ordering: spatial outer, time inner).  Pads spatial dimensions
-        to a multiple of ``window_size``.
-        """
-        if len(tensor.shape) == 4:
-            tensor = tensor[:, :, :, tf.newaxis, :]  # treat as T=1
-        t_steps = tf.shape(tensor)[3]
-        c = tf.shape(tensor)[-1]
         ws = geometry.window_size
-        padding = [
-            [0, 0],
-            [geometry.window_shift, geometry.query_height_padding],
-            [geometry.window_shift, geometry.query_width_padding],
-            [0, 0],
-            [0, 0],
-        ]
-        t = tf.pad(tensor, padding)
-        win_shape = [
-            geometry.batch_size,
-            geometry.n_window_rows,
-            ws,
-            geometry.n_window_cols,
-            ws,
-            t_steps,
-            c,
-        ]
-        t = tf.transpose(tf.reshape(t, win_shape), [0, 1, 3, 2, 4, 5, 6])
-        flat = geometry.batch_size * geometry.n_windows
-        return tf.reshape(t, [flat, ws * ws * t_steps, c])
+        shift = geometry.window_shift
+        rows, cols = tf.unstack(geometry.grid_shape)
+        bottom, right = tf.unstack(geometry.padded_shape - shape[1:3] - shift)
+        t = tf.reshape(tensor, [batch, shape[1], shape[2], -1])
+        t = tf.pad(t, [[0, 0], [shift, bottom], [shift, right], [0, 0]])
+        if geometry.indices is None:
+            t = tf.reshape(t, [batch, rows, ws, cols, ws, -1])
+            t = tf.transpose(t, [0, 1, 3, 2, 4, 5])
+        else:
+            t = tf.reshape(t, [batch, -1, tf.shape(t)[-1]])
+            t = tf.gather(t, geometry.indices, axis=1)
+        return tf.reshape(t, [batch * rows * cols, -1, channels])
 
     @classmethod
     def _build_window_mask(cls, kv_nan_mask, geometry):
-        """Build the full per-window boolean attention mask.
-
-        Combines padding validity and optional NaN positions from
-        *kv_nan_mask*.
-
-        For 4D Q/KV, *kv_nan_mask* is ``(B, H, W)`` and the returned
-        mask has shape ``(B*n_windows, 1, ws*ws)``.
-        For 5D Q/KV, *kv_nan_mask* is ``(B, H, W, T)`` and the
-        returned mask has shape ``(B*n_windows, 1, ws*ws*T)``.
-
-        Returns
-        -------
-        tf.Tensor
-            Bool attention mask.
-        """
-        T = geometry.time_steps
-        ws = geometry.window_size
-
-        # --- NaN / padding validity -----------------------------------------
-        if kv_nan_mask is not None:
-            kv_valid = ~kv_nan_mask
-            if len(kv_valid.shape) == 3:  # 4D: (B, H, W) -> add channel dim
-                kv_valid = kv_valid[..., tf.newaxis]
-        else:
-            kv_valid = tf.ones(
-                tf.stack([
-                    geometry.batch_size,
-                    geometry.query_height,
-                    geometry.query_width,
-                    T,
-                ]),
-                dtype=tf.bool,
-            )
-
-        # _partition_windows zero-pads, so padded positions become 0.0
-        # Output shape: (B*n_windows, ws*ws*T, 1)
-        valid_win = cls._partition_windows(kv_valid, geometry)
-
-        # Keras broadcasts this key-validity vector over all query tokens.
-        flat = geometry.batch_size * geometry.n_windows
-        window_t = ws * ws * T
-        kv_mask = tf.reshape(valid_win, [flat, window_t, 1])
-        return tf.transpose(kv_mask, [0, 2, 1])
+        """Mask missing keys and zero-padded tokens in the same layout."""
+        if kv_nan_mask is None and geometry is None:
+            return None
+        valid = (
+            tf.ones(geometry.query_shape[:-1], dtype=tf.bool)
+            if kv_nan_mask is None
+            else ~kv_nan_mask
+        )
+        tokens = cls._partition_windows(valid[..., None], geometry)
+        return tf.transpose(tokens, [0, 2, 1])
 
     @staticmethod
     def _compact_kv(tensors, valid):
@@ -1279,161 +1228,42 @@ class WindowedMultiHeadAttention(MultiHeadAttention):
             else tf.expand_dims(bias, axis=1) * self.head_slopes
         )
 
-    @staticmethod
-    def _reassemble_windows(output, query, geometry):
-        """Reshape windowed output back to the original spatial layout.
-
-        Handles 4D ``(B, H, W, C)`` and 5D ``(B, H, W, T, C)`` query shapes.
-        For 4D queries, T is treated as 1 and squeezed via the final reshape to
-        ``tf.shape(query)``.
-        """
-        feat_out = tf.shape(output)[-1]
-        t_steps = tf.shape(query)[3] if len(query.shape) == 5 else 1
+    def _reassemble_windows(self, output, query, geometry):
+        """Blend shared pixels before cropping the padded output."""
+        if geometry is None:
+            return tf.reshape(output, tf.shape(query))
+        batch, h, w = tf.unstack(geometry.query_shape[:3])
+        rows, cols = tf.unstack(geometry.grid_shape)
+        ph, pw = tf.unstack(geometry.padded_shape)
         ws = geometry.window_size
-        win_shape = [
-            geometry.batch_size,
-            geometry.n_window_rows,
-            geometry.n_window_cols,
-            ws,
-            ws,
-            t_steps,
-            feat_out,
-        ]
-        output = tf.transpose(
-            tf.reshape(output, win_shape), [0, 1, 3, 2, 4, 5, 6]
-        )
-        pad_shape = [
-            geometry.batch_size,
-            geometry.padded_query_height,
-            geometry.padded_query_width,
-            t_steps,
-            feat_out,
-        ]
-        output = tf.reshape(output, pad_shape)
-        ws = geometry.window_shift
-        h, w = geometry.query_height, geometry.query_width
-        output = output[:, ws : ws + h, ws : ws + w, :, :]
-        return tf.reshape(output, tf.shape(query))
-
-    def _full_attention_call(
-        self,
-        query,
-        key,
-        value,
-        training,
-        kv_nan_mask,
-        lat_lon,
-        time=None,
-        use_causal_mask=False,
-    ):
-        """Full attention path when the current call does not need windowing.
-
-        Flattens spatial dims to 3-D, computes ALiBi bias and NaN
-        masking, runs standard MHA, and reshapes back.
-        """
-        batch_size = tf.shape(query)[0]
-        feat = tf.shape(query)[-1]
-        dims = [batch_size, -1, feat]
-        q_flat = tf.reshape(query, dims)
-        k_flat = tf.reshape(key, dims)
-        v_flat = tf.reshape(value, dims)
-
-        flat_lat_lon = (
-            None
-            if lat_lon is None
-            else tf.reshape(lat_lon, [batch_size, -1, 2])
-        )
-        flat_time = (
-            None if time is None else tf.reshape(time, [batch_size, -1, 1])
-        )
-
-        attention_mask = None
-        if kv_nan_mask is not None:
-            valid = ~tf.reshape(kv_nan_mask, [batch_size, -1])
-            (k_flat, v_flat, kv_lat_lon, kv_time), valid = self._compact_kv(
-                (k_flat, v_flat, flat_lat_lon, flat_time), valid
-            )
-            attention_mask = valid[:, tf.newaxis, :]
+        shift = geometry.window_shift
+        if geometry.indices is None:
+            output = tf.reshape(output, [batch, rows, cols, ws, ws, -1])
+            output = tf.transpose(output, [0, 1, 3, 2, 4, 5])
         else:
-            kv_lat_lon = flat_lat_lon
-            kv_time = flat_time
-        bias = self._position_bias(
-            flat_lat_lon, flat_time, kv_lat_lon, kv_time
-        )
-
-        output = super().call(
-            query=q_flat,
-            value=v_flat,
-            key=k_flat,
-            attention_mask=attention_mask,
-            training=training,
-            use_causal_mask=use_causal_mask,
-            bias=bias,
-            softmax_one=self.softmax_one,
-        )
-        return tf.reshape(output, tf.shape(query))
-
-    def _window_attention_call(
-        self,
-        query,
-        key,
-        value,
-        training,
-        kv_nan_mask,
-        lat_lon,
-        window_size,
-        time=None,
-        use_causal_mask=False,
-    ):
-        """Execute the full windowed attention path."""
-        time_steps = tf.shape(query)[3] if len(query.shape) == 5 else 1
-        geometry = self._get_window_geometry(
-            query, window_size, time_steps=time_steps
-        )
-
-        q_win = self._partition_windows(query, geometry)
-        k_win = self._partition_windows(key, geometry)
-        v_win = self._partition_windows(value, geometry)
-
-        coords_win = (
-            None
-            if lat_lon is None
-            else self._partition_windows(lat_lon, geometry)
-        )
-        time_win = (
-            None if time is None else self._partition_windows(time, geometry)
-        )
-        if kv_nan_mask is None:
-            kv_mask = self._build_window_mask(None, geometry)
-            kv_coords_win = coords_win
-            kv_time_win = time_win
-        else:
-            valid = tf.cast(~kv_nan_mask, tf.bool)[..., tf.newaxis]
-            valid = tf.squeeze(
-                self._partition_windows(valid, geometry), axis=-1
+            # Positive edge weights keep singly covered borders intact.
+            i = tf.range(ws)
+            ramp = tf.minimum(
+                tf.minimum(i + 1, ws - i), self.window_overlap + 1
             )
-            (k_win, v_win, kv_coords_win, kv_time_win), kv_valid = (
-                self._compact_kv(
-                    (k_win, v_win, coords_win, time_win), valid
-                )
+            taper = tf.cast(ramp[:, None] * ramp[None, :], tf.float32)
+            raw_weights = tf.tile(tf.reshape(taper, [-1]), [rows * cols])
+            indices = geometry.indices
+            totals = tf.math.unsorted_segment_sum(
+                raw_weights, indices, ph * pw
             )
-            kv_mask = kv_valid[:, tf.newaxis, :]
-        bias_win = self._position_bias(
-            coords_win, time_win, kv_coords_win, kv_time_win
-        )
-
-        output = super().call(
-            query=q_win,
-            value=v_win,
-            key=k_win,
-            attention_mask=kv_mask,
-            training=training,
-            use_causal_mask=use_causal_mask,
-            bias=bias_win,
-            softmax_one=self.softmax_one,
-        )
-
-        return self._reassemble_windows(output, query, geometry)
+            weights = raw_weights / tf.gather(totals, indices)
+            tokens = tf.reshape(output, [batch, rows * cols * ws * ws, -1])
+            tokens = tf.transpose(tokens, [1, 0, 2])
+            output = tf.math.unsorted_segment_sum(
+                tokens * tf.cast(weights[:, None, None], tokens.dtype),
+                indices,
+                ph * pw,
+            )
+            output = tf.transpose(output, [1, 0, 2])
+        output = tf.reshape(output, [batch, ph, pw, -1])
+        output = output[:, shift : shift + h, shift : shift + w, :]
+        return tf.reshape(output, geometry.query_shape)
 
     @tf.function
     def call(
@@ -1479,23 +1309,33 @@ class WindowedMultiHeadAttention(MultiHeadAttention):
         if key is None:
             key = value
 
-        kwargs = dict(
-            query=query,
-            key=key,
-            value=value,
-            time=time,
-            training=training,
-            kv_nan_mask=kv_nan_mask,
-            lat_lon=lat_lon,
-            use_causal_mask=use_causal_mask,
-        )
-        return (
-            self._full_attention_call(**kwargs)
+        geometry = (
+            None
             if self.window_size is None
-            else self._window_attention_call(
-                **kwargs, window_size=self.window_size
-            )
+            else self._get_window_geometry(query, self.window_size)
         )
+        q, k, v, coords, times = [
+            self._partition_windows(t, geometry)
+            for t in (query, key, value, lat_lon, time)
+        ]
+        mask = self._build_window_mask(kv_nan_mask, geometry)
+        kv_coords, kv_time = coords, times
+        if kv_nan_mask is not None:
+            (k, v, kv_coords, kv_time), valid = self._compact_kv(
+                (k, v, coords, times), mask[:, 0, :]
+            )
+            mask = valid[:, None, :]
+        output = super().call(
+            query=q,
+            key=k,
+            value=v,
+            attention_mask=mask,
+            training=training,
+            use_causal_mask=use_causal_mask,
+            bias=self._position_bias(coords, times, kv_coords, kv_time),
+            softmax_one=self.softmax_one,
+        )
+        return self._reassemble_windows(output, query, geometry)
 
     def get_config(self):
         """Get config for Keras serialization."""
@@ -1503,6 +1343,7 @@ class WindowedMultiHeadAttention(MultiHeadAttention):
         config.update({
             'window_size': self.window_size,
             'window_shift': self.window_shift,
+            'window_overlap': self.window_overlap,
             'softmax_one': self.softmax_one,
             'bias_scale': self.bias_scale,
             'distance_scale': self.distance_scale,
@@ -1548,6 +1389,8 @@ class Sup3rTransformerLayer(tf.keras.layers.Layer):
         encode_query=True,
         decode=True,
         softmax_one=False,
+        *,
+        window_overlap=0,
         **kwargs,
     ):
         """
@@ -1590,13 +1433,12 @@ class Sup3rTransformerLayer(tf.keras.layers.Layer):
         temporal_distance_scale : float
             Length scale in seconds over which temporal ALiBi decays.
         window_size : int | None
-            Side length of the non-overlapping query execution block.
-            ``None`` uses full attention.
+            Side length of the query window. ``None`` uses full attention.
         window_shift : int
-            Shift of the query-window start on the token grid. This is
-            only active when the current call uses multiple windows;
-            otherwise it is ignored because the layer routes to full
-            attention.
+            Shift of the query-window start on the token grid.
+        window_overlap : int
+            Spatial tokens shared and blended between adjacent attention
+            windows along each axis. Zero disables overlap.
         dropout : float
             Dropout rate for attention weights.
         encode_query : bool
@@ -1666,6 +1508,7 @@ class Sup3rTransformerLayer(tf.keras.layers.Layer):
             softmax_one=self.softmax_one,
             window_size=self.window_size,
             window_shift=self.window_shift,
+            window_overlap=window_overlap,
             num_heads=self.num_heads,
             key_dim=self.key_dim,
             bias_scale=self.bias_scale,
@@ -1870,6 +1713,7 @@ class Sup3rTransformerLayer(tf.keras.layers.Layer):
             'temporal_distance_scale': self.temporal_distance_scale,
             'window_size': self.window_size,
             'window_shift': self.window_shift,
+            'window_overlap': self.attn.window_overlap,
             'softmax_one': self.softmax_one,
             'dropout': self.dropout,
             'encode_query': self.encode_query,
@@ -2156,6 +2000,8 @@ class Sup3rHierarchicalTransformerBlock(tf.keras.layers.Layer):
         min_period_temporal=1,
         max_period_temporal=864000,
         softmax_one=True,
+        *,
+        decoder_window_overlap=0,
         **kwargs,
     ):
         """Initialize the hierarchical transformer block.
@@ -2187,6 +2033,9 @@ class Sup3rHierarchicalTransformerBlock(tf.keras.layers.Layer):
             Shift increment at each scale. Zero disables shifting (default).
             None evenly distributes offsets over the local stage depth,
             staggering the decoder by half a shift increment.
+        decoder_window_overlap : int
+            Spatial tokens to overlap and blend along each axis in the last
+            layer of the finest decoder stage only. Zero disables overlap.
         bias_scales : float | sequence[float]
             Spatial ALiBi scale at each scale.
         distance_scales : float | sequence[float]
@@ -2236,6 +2085,13 @@ class Sup3rHierarchicalTransformerBlock(tf.keras.layers.Layer):
         self.window_sizes = self._stage_values(
             window_sizes, n_stages, 'window_sizes'
         )
+        if decoder_window_overlap and (
+            n_stages < 2 or self.stage_depths[0] < 1
+        ):
+            raise ValueError(
+                'decoder_window_overlap requires a decoder layer.'
+            )
+        self.decoder_window_overlap = decoder_window_overlap
         self.softmax_one = softmax_one
         self.window_shifts = self._stage_values(
             window_shifts, n_stages, 'window_shifts'
@@ -2312,6 +2168,9 @@ class Sup3rHierarchicalTransformerBlock(tf.keras.layers.Layer):
                 shift = slot * window_size // (2 * depth)
             else:
                 shift = layer_index * increment % window_size
+            final_decoder = (
+                decoder and stage_index == 0 and layer_index == depth - 1
+            )
             layer = Sup3rTransformerLayer(
                 name=f'{name}_layer_{layer_index}',
                 patch_size=1,
@@ -2330,6 +2189,9 @@ class Sup3rHierarchicalTransformerBlock(tf.keras.layers.Layer):
                 ),
                 window_size=window_size,
                 window_shift=shift,
+                window_overlap=(
+                    self.decoder_window_overlap if final_decoder else 0
+                ),
                 softmax_one=self.softmax_one,
                 dropout=self.dropout[stage_index],
                 encode_query=False,
@@ -2594,6 +2456,7 @@ class Sup3rHierarchicalTransformerBlock(tf.keras.layers.Layer):
             'key_dims': self.key_dims,
             'window_sizes': self.window_sizes,
             'window_shifts': self.window_shifts,
+            'decoder_window_overlap': self.decoder_window_overlap,
             'softmax_one': self.softmax_one,
             'bias_scales': self.bias_scales,
             'distance_scales': self.distance_scales,
