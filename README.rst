@@ -95,9 +95,9 @@ Installation
 Simple Install
 --------------
 
-1. Use conda (anaconda or miniconda) to create a phygnn environment: ``conda create --name phygnn python=3.9``
+1. Use conda (anaconda or miniconda) to create a phygnn environment: ``conda create --name phygnn python=3.12``
 
-    i. Note that phygnn is tested with python >= 3.8 via pip install.
+    i. phygnn is tested with Python 3.10 through 3.13.
 
 2. Activate your new conda env: ``conda activate phygnn``
 3. Install with pip:
@@ -108,7 +108,7 @@ Simple Install
 Developer Install
 -----------------
 
-1. Use conda (anaconda or miniconda) to create a phygnn environment: ``conda create --name phygnn python=3.9``
+1. Use conda (anaconda or miniconda) to create a phygnn environment: ``conda create --name phygnn python=3.12``
 2. Activate your new conda env: ``conda activate phygnn``
 3. Clone the phygnn repository: ``git clone git@github.com:NatLabRockies/phygnn.git``
 4. Navigate to the cloned repo and checkout your desired branch: ``git checkout main`` or ``git checkout <branch>``
