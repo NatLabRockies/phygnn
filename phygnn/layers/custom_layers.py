@@ -3,7 +3,6 @@
 
 import logging
 from dataclasses import dataclass
-from typing import Union
 
 import numpy as np
 import tensorflow as tf
@@ -43,18 +42,18 @@ class WindowGeometry:
     """Computed layout for one windowed-attention call."""
 
     batch_size: tf.Tensor
-    query_height: Union[int, tf.Tensor]
-    query_width: Union[int, tf.Tensor]
-    window_size: Union[int, tf.Tensor]
-    window_shift: Union[int, tf.Tensor]
-    query_height_padding: Union[int, tf.Tensor]
-    query_width_padding: Union[int, tf.Tensor]
-    padded_query_height: Union[int, tf.Tensor]
-    padded_query_width: Union[int, tf.Tensor]
-    n_window_rows: Union[int, tf.Tensor]
-    n_window_cols: Union[int, tf.Tensor]
-    n_windows: Union[int, tf.Tensor]
-    time_steps: Union[int, tf.Tensor] = 1
+    query_height: int | tf.Tensor
+    query_width: int | tf.Tensor
+    window_size: int | tf.Tensor
+    window_shift: int | tf.Tensor
+    query_height_padding: int | tf.Tensor
+    query_width_padding: int | tf.Tensor
+    padded_query_height: int | tf.Tensor
+    padded_query_width: int | tf.Tensor
+    n_window_rows: int | tf.Tensor
+    n_window_cols: int | tf.Tensor
+    n_windows: int | tf.Tensor
+    time_steps: int | tf.Tensor = 1
 
 
 def _get_keras_mask(x):
