@@ -41,19 +41,12 @@ def _register_custom_layer_objects():
 class WindowGeometry:
     """Computed layout for one windowed-attention call."""
 
-    batch_size: tf.Tensor
-    query_height: int | tf.Tensor
-    query_width: int | tf.Tensor
-    window_size: int | tf.Tensor
-    window_shift: int | tf.Tensor
-    query_height_padding: int | tf.Tensor
-    query_width_padding: int | tf.Tensor
-    padded_query_height: int | tf.Tensor
-    padded_query_width: int | tf.Tensor
-    n_window_rows: int | tf.Tensor
-    n_window_cols: int | tf.Tensor
-    n_windows: int | tf.Tensor
-    time_steps: int | tf.Tensor = 1
+    query_shape: tf.Tensor
+    padded_shape: tf.Tensor
+    grid_shape: tf.Tensor
+    window_size: int
+    window_shift: int
+    indices: tf.Tensor | None
 
 
 def _get_keras_mask(x):
